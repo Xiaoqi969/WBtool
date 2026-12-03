@@ -380,7 +380,7 @@ python build.py island     # 只构建旧 Electron 版（已弃用，需 Node.js
 | `assets/promo-1536x864.png` | **README 头图**：胶囊主视觉 + 真实 UI 面板合成的宣传图。 |
 | `assets/README.md` | **资源说明**：图标来源、版权声明、替换方法。 |
 | `README.md` | 本文件。 |
-| `CHANGELOG.md` | **版本变更记录**，当前 v3.3.0。 |
+| `CHANGELOG.md` | **版本变更记录**，当前 v3.3.1。 |
 | `CONTRIBUTING.md` | **贡献指南**：本地运行、代码结构、验证清单、隐私红线、提交规范。 |
 | `LICENSE` | **MIT 许可证全文**，Copyright (c) 2026 小柒。不含 `assets/` 图标的授权。 |
 | `.gitignore` | 排除规则：按「个人隐私数据 / 二进制程序 / 构建产物 / 缓存 / 编辑器」分组，每条带注释。 |

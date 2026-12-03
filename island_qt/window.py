@@ -255,10 +255,14 @@ class IslandWindow(QtWidgets.QWidget):
         min_y, max_y = a.top() - 8, a.bottom() + 1 - 40
         return (min(max_x, max(min_x, float(bx))), min(max_y, max(min_y, float(by))))
 
-    def body_origin(self) -> tuple[float, float]:
-        """本体左上角的全局坐标 —— 存盘存的是这个，不是窗口位置。"""
+    def _origin_of(self, body: QtCore.QRectF) -> tuple[float, float]:
+        """某个本体矩形左上角的全局坐标 = 窗口位置 + 本体在窗口内的偏移。"""
         p = self.pos()
-        return (p.x() + self.body.x(), p.y() + self.body.y())
+        return (p.x() + body.x(), p.y() + body.y())
+
+    def body_origin(self) -> tuple[float, float]:
+        """当前本体左上角的全局坐标（展开态是 640 宽大框的左上角）。"""
+        return self._origin_of(self.body)
 
     def _place_window(self, force: bool = False) -> None:
         """首次放置：优先用上次拖到的本体位置，没存过就居中贴顶。"""
@@ -364,6 +368,14 @@ class IslandWindow(QtWidgets.QWidget):
 
         弹簧全 snap，交叉淡入也跳过 —— 那 0.25s 的淡入同样属于「动画」，
         既然用户明确要求减弱动效，就不该留下一个更小号的同款。
+        """
+        self._settle(w, h, expanded)
+
+    def _settle(self, w: float, h: float, expanded: bool) -> None:
+        """四根弹簧与交叉淡入一步落终值，丢掉上一帧玻璃采样后重建形状。
+
+        `_snap_to_end`（减弱动效）与 `_on_settings_changed`（运行中切到减弱动效）共用。
+        六步缺一不可：少 snap 一根弹簧会留下过冲，少清 _bd_prev 会在重建时叠一张旧玻璃。
         """
         self.sw.snap(w)
         self.sh.snap(h)
@@ -480,9 +492,7 @@ class IslandWindow(QtWidgets.QWidget):
         不能用 `body_origin()`：展开态的 body 是 640 宽的大框，左上角比胶囊靠左 180px，
         存下去下次启动胶囊就会右移一截。
         """
-        p = self.pos()
-        body = self._body_rect(self.compact.width, CAPSULE_H)
-        return (p.x() + body.x(), p.y() + body.y())
+        return self._origin_of(self._body_rect(self.compact.width, CAPSULE_H))
 
     # ================================================================ 置顶 / 唤回
     def set_pinned(self, pinned: bool, persist: bool = True) -> None:
@@ -567,12 +577,7 @@ class IslandWindow(QtWidgets.QWidget):
             return
         # 刚被要求「减少动画」：正在跑的弹簧立刻落终态，剩下的过冲不该再演给用户看
         w, h = self.target_size()
-        self.sw.snap(w)
-        self.sh.snap(h)
-        self.content_a.snap(1.0 if self.expanded else 0.0)
-        self.compact_a.snap(0.0 if self.expanded else 1.0)
-        self._bd_prev = None
-        self._rebuild()
+        self._settle(w, h, self.expanded)
 
     def _hit(self, lp: QtCore.QPointF) -> bool:
         if not self.path.isEmpty() and self.path.contains(lp):

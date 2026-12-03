@@ -23,18 +23,33 @@ python island_qt/main.py --self-test 20    # 20 秒后自检退出，无需人�
 
 | 位置 | 作用 |
 |---|---|
-| `scanlib.py` | **共享解析内核**：读 jsonl、判时间戳单位、抽可展示字段的唯一实现，报告与灵动岛共用（改口径要同步 `island/src/scanner.js` 的注释约定） |
+| `scanlib.py` | **共享解析内核**：读 jsonl、判时间戳单位、抽可展示字段的唯一实现，报告与灵动岛共用。`Line` / `Row` 的字段契约由 `island_qt/_probe_b16.py` 钉死，改内部实现前先跑它 |
 | `wb_usage_app.py` → 数据扫描层 | `collect_all()` 逐行解析 jsonl，只提取统计字段；`scan_old_files()` 只读找出超期文件 |
 | `wb_usage_app.py` → `HTML_TEMPLATE` | 内联 CSS / HTML / JS 的报告模板，占位符 `__DATA__`、`__ALIAS__`；含底部「数据清理」面板 |
 | `wb_usage_app.py` → 清理流程 | `clean_execute()`（只读预览 / 备份到 `WBtool_backup/` / 移入回收站）、`send_to_recycle_bin()`（Windows 回收站，零依赖）、`clean_result_html()`（结果页）、`run_clean()`（CLI 入口） |
 | `wb_usage_app.py` → 入口逻辑 | 路径解析、浏览器发现、日志、提示页、CLI 参数 |
-| `island_qt/` | **灵动岛（PySide6 / Qt 6）**：`window.py` 窗口与形变、`content/` 两态内容、`engine/` 摘屏与弹簧与几何、`ui/theme.py` 主题、`scan_service.py` 扫描线程、`tray.py` 托盘。`_probe_b*.py` 是各批次的量化验收脚本 |
+| `island_qt/` | **灵动岛（PySide6 / Qt 6）**：`window.py` 窗口与形变、`content/` 两态内容、`engine/` 摘屏与弹簧与几何、`ui/theme.py` 主题、`scan_service.py` 扫描线程、`tray.py` 托盘。`_probe_b*.py` 是各批次的量化验收脚本；其中 B10–B18 是回归硬门禁（见下） |
 | `island/` | 旧 Electron 工程（已停用），仅用于回退比对 |
 | `build.py` | Windows 打包脚本 |
 
 ## 修改后请至少跑一遍
 
+> **解释器**：灵动岛与打包必须用**装了 PySide6 的那个 Python**。本机是 `D:/python/python310/python.exe`；
+> PATH 上的 `python` 可能是别的运行时（没有 PySide6），用错了探针会报 `ModuleNotFoundError: PySide6`。
+> PowerShell 不展开 `island_qt/*.py` 这类通配符，编译检查请逐个文件传入或用 `Get-ChildItem` 展开。
+
 ```bash
+# 0. 回归硬门禁（改 scanlib / 报表数据层 / 清理流程 / 灵动岛任一处都跑；全部须 PASS / OK）
+python island_qt/_probe_b10.py     # 展开态布局算术
+python island_qt/_probe_b11.py     # scanlib 口径 + 自定义标题 + 增量读取
+python island_qt/_probe_b12.py     # 快照三函数（空扫描不覆盖 / 幂等 / 脱敏）
+python island_qt/_probe_b13.py     # 灵动岛 Tracker：配额分窗 / 流速窗口 / 上下文
+python island_qt/_probe_b14.py     # 报表配额分桶端到端
+python island_qt/_probe_b15.py     # 额度卡轮播 + 离屏绘制 + window 接线
+python island_qt/_probe_b16.py     # scanlib 契约快照（Line/Row 字段、两种读取等价）
+python island_qt/_probe_b17.py     # 两级删除范围 / 清理预览零副作用 / DATA 隐私键集合
+python island_qt/_probe_b18.py     # 几何常量算术 / 定时器停表接线 / 四套主题键 / 画刷一致
+
 # 1. Python 语法
 python -c "import py_compile; py_compile.compile('wb_usage_app.py', doraise=True)"
 

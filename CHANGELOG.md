@@ -2,6 +2,54 @@
 
 > 文件说明：记录 WBtool 每个公开版本的变更。格式参考 Keep a Changelog，日期为 `YYYY-MM-DD`。
 
+## v3.3.1 — 2026-12-03
+
+内部重构：**无功能变化、无数据口径变化**。只收敛重复实现、钉死契约，报表数字与灵动岛
+summary 与 v3.3.0 逐项相等（26107 次调用 / 93,090 行 / 3,479,780,700 token 的对账哈希全部一致）。
+
+### 重构（行为不变）
+
+- `scanlib.py`：`iter_jsonl` 与 `IncrementalReader._read_chunk` 原本各写一份「一行文本 → Row」
+  的解析，收敛为 `_parse_line`（`iter_jsonl` 仍逐行流式，不整读文件）；`to_line` 里 8 处
+  「是字符串就取否则回落」收敛为 `_text()` / `_dict()`；`import re` 提到模块顶部。
+  `Line` / `Row` 的字段名与顺序、所有函数签名不变。
+- `wb_usage_app.py`：`collect_all` 的 daily 桶形状与会话累加抽成 `_new_daily()` /
+  `_accum_session()`，热循环结构不变；`clean_execute` 备份 / 回收站两条路径原本各写一份
+  逐文件二次校验，收敛为 `_verify_clean_target()`（异常文案与顺序逐字保留）。
+  `scan_old_files` 的解析循环**刻意未合并**——它需要区分「文件打不开 → 整文件跳过」与
+  「空文件 → 按 mtime 判定」，`iter_jsonl` 内部吞掉 open 的 OSError，复用会改变这个边界。
+- 报告模板：`svgBars` 与 `trendBars` 逐字相同的「横轴标签下标」逻辑（v3.0.1 修叠字时改了
+  两处的那段）抽成 `labelIdx()`；三张图的 SVG 输出与改前逐字节相同。
+- `island_qt/scan_service.py`：`rate_per_sec` / `session_rate` / `_trim_flows` 三处散落的
+  「两倍窗口懒裁剪」与「窗口内求和 ÷ 窗口秒数」抽成 `_trim_before()` / `_windowed_rate()`；
+  模块文档里「窗口一换就把旧点丢掉」与实际（按窗口分桶、取采样最新一窗）不符，已改正。
+- `island_qt/window.py`：`_snap_to_end` 与 `_on_settings_changed` 相同的六步「弹簧落终态」
+  抽成 `_settle()`；`body_origin` / `_collapsed_origin` 共用 `_origin_of()`。
+- `island_qt/engine/glass.py`：`brush()` 原本是 `brush_for()` 的逐行复制，改为委托。
+- `build.py` 注释里冻结态日志路径写错（`%LOCALAPPDATA%/WBtool/`），改为实际的
+  `%APPDATA%/WBtool-island/island-qt.log`。
+
+### 新增探针（回归护栏）
+
+- `_probe_b16.py`（60 项）：`Line` / `Row` 契约快照；`iter_jsonl` 与 `IncrementalReader` 对含
+  坏行 / 非 dict / 无时间戳 / 半行 / 截断的文件产出完全相同的 Row 序列；`to_line` 回落链。
+- `_probe_b17.py`（61 项）：`scan_old_files` 两级删除范围（近 7 天活跃与今日触碰永不清除、
+  闲置仅清全量超 N 天、无时间戳退化 mtime）；`clean_execute` 预览零副作用、备份先复制校验
+  再删、回收站只交可清除文件、越界 / 大小不一致中止且不动其它文件；`--clean` 缺 `--yes`
+  降级；预览结果页不含绝对路径；`collect_all` 输出键集合固定且不含任何正文类键。
+- `_probe_b18.py`（87 项）：几何常量算术（`BODY_TOP + EXP_H_MAX + 14 ≤ WIN_H`、
+  `compact.H == CAPSULE_H`、`QUOTA_H` 分项）、收起 / 隐藏 / 关闭三处停表接线、四套主题
+  键齐全、`brush()` 与 `brush_for()` 同刷、收起态格式化宽度契约。
+
+### 验证
+
+- B10–B18 全部 PASS / OK；报表对冻结副本的 39 个对账字段（records / daily / sessions /
+  genCredit / quota / oldFiles 的 SHA256、快照幂等与空扫描不覆盖、merge 注入后 token 与
+  调用次数守恒）与重构前完全一致；报告 DOM 元素计数与三张图 SVG 与重构前逐字节相同；
+  灵动岛 20 秒自检与 5 档 DPI 矩阵通过。
+- 已知未改（超出本次范围，待单独决定）：`fmt_tokens(999950≤n<1e6)` 输出 `1000.0K`（7 字符）、
+  `fmt_credit(≥1e6)` 不折 M——均为四舍五入进位的窄区间，收起态今日数值实际到不了。
+
 ## v3.3.0 — 2026-11-28
 
 额度卡不再只画一个模型：有多个模型时**每 4 秒自动换一张**，轮流看完全部。

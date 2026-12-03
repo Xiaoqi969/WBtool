@@ -11,7 +11,7 @@
     2. 只读：永不修改、移动或写入任何日志文件
     3. 只提取可展示的统计字段，不保留正文内容
 
-口径（与 island/src/scanner.js 严格对齐；改动请同步两边）
+口径（契约由 island_qt/_probe_b16.py 钉死；旧 Electron 版 island/src/scanner.js 已冻结，不再要求同步）
     - 时间戳：>1e11 视为毫秒，否则秒；本地时间，与 HTML 报告一致
     - Token：usage 经 norm_usage 拆出 input/output/total
     - 积分：providerData.rawUsage.credit（LLM 调用行）+ type=="credit-usage" 事件
@@ -28,6 +28,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 from pathlib import Path
 from typing import Dict, Iterator, List, NamedTuple, Optional, Tuple
 
@@ -42,6 +43,7 @@ RATE_WINDOW_MS = 15_000
 MS_THRESHOLD = 1e11             # 大于此值视为毫秒时间戳
 UNKNOWN_DAY = "unknown"         # 取不到时间戳的桶名
 IMAGE_TYPES = ("image_blob_ref", "input_image", "image")
+_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")   # short_proj 用：剥掉 Windows 盘符前缀
 
 
 def default_projects_dir() -> Path:
@@ -226,8 +228,7 @@ def short_proj(path: str) -> str:
     """
     if not isinstance(path, str) or not path:
         return ""
-    import re
-    a = re.sub(r"^[a-zA-Z]:[\\/]", "", path).replace("\\", "/").split("/")
+    a = _DRIVE_RE.sub("", path).replace("\\", "/").split("/")
     a = [x for x in a if x]
     # 剥离 `Users/<name>/` 或 `home/<name>/` 前缀，连用户名一起去掉
     if len(a) >= 2 and a[0].lower() in ("users", "home", "用户"):
@@ -269,11 +270,29 @@ class Line(NamedTuple):
     quota: Optional[dict]
 
 
-def iter_jsonl(path, *, mtime_ms=None) -> Iterator[Row]:
-    """全量逐行读取一个 jsonl 文件。
+_EMPTY_ROW = Row(None, None, UNKNOWN_DAY)
 
-    空行不产出；解析失败或非 dict 的行产出一个 data=None 的 Row，
-    让调用方自行决定「计数但不统计」（报表需要总行数，灵动岛直接丢弃）。
+
+def _parse_line(text: str, mtime_ms=None) -> Row:
+    """一行已去掉首尾空白的文本 → Row。iter_jsonl 与 IncrementalReader 共用这一处解析。
+
+    坏 JSON / 非 dict 的行返回共享的空 Row（data=None），由调用方决定「计数但不统计」
+    （报表要总行数，灵动岛直接丢弃）。Row 是不可变的 NamedTuple，共享实例是安全的。
+    """
+    try:
+        o = json.loads(text)
+    except json.JSONDecodeError:
+        return _EMPTY_ROW
+    if not isinstance(o, dict):
+        return _EMPTY_ROW
+    moment = to_moment(o.get("timestamp"), mtime_ms)
+    return Row(o, moment, day_of(moment))
+
+
+def iter_jsonl(path, *, mtime_ms=None) -> Iterator[Row]:
+    """全量逐行读取一个 jsonl 文件（流式，不把整个文件读进内存）。
+
+    空行不产出；解析失败或非 dict 的行产出一个 data=None 的 Row。
     """
     try:
         fh = open(path, "r", encoding="utf-8", errors="ignore")
@@ -282,18 +301,18 @@ def iter_jsonl(path, *, mtime_ms=None) -> Iterator[Row]:
     with fh:
         for raw in fh:
             text = raw.strip()
-            if not text:
-                continue
-            try:
-                o = json.loads(text)
-            except json.JSONDecodeError:
-                yield Row(None, None, UNKNOWN_DAY)
-                continue
-            if not isinstance(o, dict):
-                yield Row(None, None, UNKNOWN_DAY)
-                continue
-            moment = to_moment(o.get("timestamp"), mtime_ms)
-            yield Row(o, moment, day_of(moment))
+            if text:
+                yield _parse_line(text, mtime_ms)
+
+
+def _text(v, default: str = "") -> str:
+    """字符串原样返回；其它任何类型（含 None）回落默认值。"""
+    return v if isinstance(v, str) else default
+
+
+def _dict(v) -> dict:
+    """dict 原样返回；其它任何类型回落空 dict。"""
+    return v if isinstance(v, dict) else {}
 
 
 def to_line(row: Row, fallback_proj: str = "", titles: Optional[Dict[str, str]] = None) -> Line:
@@ -302,14 +321,14 @@ def to_line(row: Row, fallback_proj: str = "", titles: Optional[Dict[str, str]] 
     titles 是 custom_titles() 的结果：sid 命中则用用户改过的界面名，
     否则回落到 aiTitle。不传时行为与旧版完全一致（便于探针/单测）。"""
     o = row.data or {}
-    pd = o.get("providerData") if isinstance(o.get("providerData"), dict) else {}
-    typ = o.get("type") if isinstance(o.get("type"), str) else UNKNOWN_DAY
-    sid = o.get("sessionId") if isinstance(o.get("sessionId"), str) else ""
-    cwd = o.get("cwd") if isinstance(o.get("cwd"), str) else ""
-    msg = o.get("message") if isinstance(o.get("message"), dict) else {}
+    pd = _dict(o.get("providerData"))
+    typ = _text(o.get("type"), UNKNOWN_DAY)
+    sid = _text(o.get("sessionId"))
+    cwd = _text(o.get("cwd"))
+    msg = _dict(o.get("message"))
     usage = msg.get("usage") or pd.get("usage")
     nu = norm_usage(usage)
-    ru = pd.get("rawUsage") if isinstance(pd.get("rawUsage"), dict) else {}
+    ru = _dict(pd.get("rawUsage"))
 
     credit = float(num(ru.get("credit")))
     original = float(num(ru.get("original_credit")))
@@ -327,10 +346,10 @@ def to_line(row: Row, fallback_proj: str = "", titles: Optional[Dict[str, str]] 
         quota = {
             "model": q["model"],
             "percent": num(q.get("percent")),
-            "resetAt": q.get("reset_at") if isinstance(q.get("reset_at"), str) else "",
+            "resetAt": _text(q.get("reset_at")),
         }
 
-    name = (titles or {}).get(sid) or (o.get("aiTitle") if isinstance(o.get("aiTitle"), str) else "")
+    name = (titles or {}).get(sid) or _text(o.get("aiTitle"))
     return Line(
         typ=typ,
         sid=sid,
@@ -345,7 +364,7 @@ def to_line(row: Row, fallback_proj: str = "", titles: Optional[Dict[str, str]] 
         thinking=thinking,
         miss=miss,
         hit=hit,
-        model=pd.get("model") if isinstance(pd.get("model"), str) else "unknown",
+        model=_text(pd.get("model"), "unknown"),
         quota=quota,
     )
 
@@ -408,16 +427,6 @@ class IncrementalReader:
         rows: List[Row] = []
         for text in complete.decode("utf-8", "ignore").split("\n"):
             text = text.strip()
-            if not text:
-                continue
-            try:
-                o = json.loads(text)
-            except json.JSONDecodeError:
-                rows.append(Row(None, None, UNKNOWN_DAY))
-                continue
-            if not isinstance(o, dict):
-                rows.append(Row(None, None, UNKNOWN_DAY))
-                continue
-            moment = to_moment(o.get("timestamp"), mtime_ms)
-            rows.append(Row(o, moment, day_of(moment)))
+            if text:
+                rows.append(_parse_line(text, mtime_ms))
         return rows

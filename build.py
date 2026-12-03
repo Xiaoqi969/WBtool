@@ -175,7 +175,7 @@ def build_island_qt(tmp):
       2. `--add-data assets;assets` —— tray.py 用 `Path(__file__).parent.parent/assets/WBtool.ico`，
          冻结后 `__file__` 在 `_MEIPASS/island_qt/`，图标必须落在 `_MEIPASS/assets/`。
       3. `--windowed` —— 无控制台；启动日志由 main.py 在冻结态重定向到
-         `%LOCALAPPDATA%/WBtool/island-qt.log`，否则 --self-test 的输出没地方看。
+         `%APPDATA%/WBtool-island/island-qt.log`，否则 --self-test 的输出没地方看。
     """
     if not ISLAND_QT_ENTRY.is_file():
         sys.exit(f"缺少灵动岛入口：{ISLAND_QT_ENTRY}")

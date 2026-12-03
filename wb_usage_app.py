@@ -78,7 +78,7 @@ from scanlib import (
     to_moment,
 )
 
-__version__ = "3.3.0"
+__version__ = "3.3.1"
 APP_NAME = "WBtool"
 CLEAN_DAYS_DEFAULT = 30        # 「可清除」阈值（天）：闲置会话中只有全部数据都超过该天数的才清除，可用 --days 覆盖
 KEEP_RECENT_DAYS = 7           # 规则1：近 N 天内有过对话的会话，无论文件多旧都【永不清除】
@@ -268,6 +268,36 @@ def quota_series(buckets, now_ts=None):
     return out
 
 
+def _new_daily() -> dict:
+    """daily[day] 的固定形状：按天预聚合的行为统计（键集合由 _probe_b17 钉死）。"""
+    return {
+        "tools": {}, "types": {}, "status": {}, "hours": {},
+        "images": 0, "reasoning": 0, "snapshots": 0,
+        "genCredit": 0.0, "genEvents": 0, "lines": 0,
+    }
+
+
+def _accum_session(sessions: dict, ln, day: str) -> None:
+    """把一行折进会话元信息（不含正文）。ln 必须带非空 sid。
+
+    真实工作目录优先：会话首行可能缺 cwd，后续行补上。
+    """
+    s = sessions.setdefault(ln.sid, {
+        "id": ln.sid, "title": "", "cwd": ln.proj,
+        "first": day, "last": day, "lines": 0,
+    })
+    s["lines"] += 1
+    if ln.cwd and ":" in ln.cwd and ":" not in s["cwd"]:
+        s["cwd"] = ln.cwd
+    if day != "unknown":
+        if s["first"] == "unknown" or day < s["first"]:
+            s["first"] = day
+        if day > s["last"]:
+            s["last"] = day
+    if not s["title"] and ln.title:
+        s["title"] = ln.title[:80]
+
+
 def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
     """扫描 jsonl，只提取可展示的统计字段；projects_dir 为 None 时使用默认目录。"""
     records = []          # 每次 LLM 调用：token / 积分 / 模型 / 项目 / 会话 / 时间
@@ -307,11 +337,7 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
                 typ, sid, cwd, proj, pd = ln.typ, ln.sid, ln.cwd, ln.proj, ln.pd
 
                 # --- 按天行为聚合 ---
-                d = daily.setdefault(day, {
-                    "tools": {}, "types": {}, "status": {}, "hours": {},
-                    "images": 0, "reasoning": 0, "snapshots": 0,
-                    "genCredit": 0.0, "genEvents": 0, "lines": 0,
-                })
+                d = daily.setdefault(day, _new_daily())
                 d["lines"] += 1
                 bump(d["types"], typ)
                 if hour >= 0:
@@ -331,21 +357,7 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
 
                 # --- 会话元信息 ---
                 if sid:
-                    s = sessions.setdefault(sid, {
-                        "id": sid, "title": "", "cwd": proj,
-                        "first": day, "last": day, "lines": 0,
-                    })
-                    s["lines"] += 1
-                    # 真实工作目录优先：会话首行可能缺 cwd，后续行补上
-                    if cwd and ":" in cwd and ":" not in s["cwd"]:
-                        s["cwd"] = cwd
-                    if day != "unknown":
-                        if s["first"] == "unknown" or day < s["first"]:
-                            s["first"] = day
-                        if day > s["last"]:
-                            s["last"] = day
-                    if not s["title"] and ln.title:
-                        s["title"] = ln.title[:80]
+                    _accum_session(sessions, ln, day)
 
                 # --- 生成工具独立积分（图片生成等） ---
                 if typ == "credit-usage":
@@ -900,23 +912,27 @@ function bars(items,keyFn,valFn,labelFn,topN,amber){
       <div class="track"><div class="fill${amber?' amber':''}" style="width:${p}%"></div></div>
       <div class="val">${labelFn(d)}</div></div>`; }).join('');
 }
+// 横轴标签下标：每 every 个取一个；末尾日期必定显示，但若它与上一个标签挨得太近，
+// 就让它顶替上一个——否则 `11-21` / `11-22` 两个标签会叠在一起。
+// svgBars 与 trendBars 共用（v3.0.1 修叠字时这段逻辑要改两处，现在只改这里）。n 必须 ≥1。
+function labelIdx(n,every){
+  every=Math.max(1,every);
+  const idx=[];
+  for(let i=0;i<n;i+=every) idx.push(i);
+  const last=n-1;
+  if(idx[idx.length-1]!==last){
+    if(last-idx[idx.length-1]<every) idx.pop();
+    idx.push(last);
+  }
+  return new Set(idx);
+}
 function svgBars(items,opt){
   if(!items.length) return '<div style="color:#8a94a3;padding:20px">该范围无数据</div>';
   const H=opt.H||170,padB=24,padT=12,padL=38,padR=8;
   const step=Math.max(14,opt.W/items.length);
   const W=Math.max(opt.W,items.length*step+padL+padR), bw=Math.max(6,Math.min(40,step*0.62));
   const max=Math.max(...items.map(d=>d.v),1), plotH=H-padT-padB;
-  // 先算要画标签的下标；末尾日期必定显示，但若它与上一个标签挨得太近，
-  // 就让它顶替上一个——否则 `11-21` / `11-22` 两个标签会叠在一起。
-  const every=opt.labelEvery===undefined?1:Math.max(1,opt.labelEvery);
-  const labelIdx=[];
-  for(let i=0;i<items.length;i+=every) labelIdx.push(i);
-  const last=items.length-1;
-  if(labelIdx[labelIdx.length-1]!==last){
-    if(last-labelIdx[labelIdx.length-1]<every) labelIdx.pop();
-    labelIdx.push(last);
-  }
-  const labelSet=new Set(labelIdx);
+  const labelSet=labelIdx(items.length,opt.labelEvery===undefined?1:opt.labelEvery);
   let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`;
   for(let g=0;g<=3;g++){ const y=padT+plotH*g/3;
     s+=`<line x1="${padL}" y1="${y}" x2="${W-4}" y2="${y}" stroke="#eef2f4"/>`;
@@ -935,16 +951,7 @@ function trendBars(days){
   const step=Math.max(15,1000/days.length);
   const W=Math.max(1000,days.length*step+padL+padR), bw=Math.max(8,Math.min(48,step*0.62));
   const max=Math.max(...days.map(d=>d.t),1), plotH=H-padT-padB;
-  // 与 svgBars 同理：末尾日期必定显示，太靠近上一个标签时顶替它
-  const every=Math.max(1,Math.ceil(days.length/12));
-  const labelIdx=[];
-  for(let i=0;i<days.length;i+=every) labelIdx.push(i);
-  const last=days.length-1;
-  if(labelIdx[labelIdx.length-1]!==last){
-    if(last-labelIdx[labelIdx.length-1]<every) labelIdx.pop();
-    labelIdx.push(last);
-  }
-  const labelSet=new Set(labelIdx);
+  const labelSet=labelIdx(days.length,Math.ceil(days.length/12));
   let s=`<svg width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">`;
   for(let g=0;g<=4;g++){ const y=padT+plotH*g/4;
     s+=`<line x1="${padL}" y1="${y}" x2="${W-4}" y2="${y}" stroke="#eef2f4"/>`;
@@ -1443,6 +1450,20 @@ def send_to_recycle_bin(paths):
         return (len(failed) == 0), failed
 
 
+def _verify_clean_target(root: Path, item: dict) -> Path:
+    """执行前对单个文件做二次校验，返回解析后的绝对路径；任一条件不满足立即中止。
+
+    四道检查与预览时一致：仍在日志目录内、后缀仍是 .jsonl、仍是文件、大小与预览一致。
+    备份与回收站两条路径共用，避免其中一边漏改。
+    """
+    src = (root / item["rel"]).resolve()
+    if root not in src.parents or src.suffix.lower() != ".jsonl" or not src.is_file():
+        raise RuntimeError("异常路径，已中止清理：" + item["rel"])
+    if src.stat().st_size != item["size"]:
+        raise RuntimeError("文件大小与预览不一致，已中止清理：" + item["rel"])
+    return src
+
+
 def clean_execute(projects_dir, days, apply, mode):
     """只读预览或执行清理，返回 (info, moved, dest, mode)。
 
@@ -1472,12 +1493,7 @@ def clean_execute(projects_dir, days, apply, mode):
         for start in range(0, len(files), CLEAN_BATCH_SIZE):
             batch = files[start:start + CLEAN_BATCH_SIZE]
             for item in batch:
-                src = (root / item["rel"]).resolve()
-                if root not in src.parents or src.suffix.lower() != ".jsonl" or not src.is_file():
-                    raise RuntimeError("异常路径，已中止清理：" + item["rel"])
-                st = src.stat()
-                if st.st_size != item["size"]:
-                    raise RuntimeError("文件大小与预览不一致，已中止清理：" + item["rel"])
+                src = _verify_clean_target(root, item)
                 dst = (dest_root / item["rel"]).resolve()
                 if dest_root not in dst.parents:
                     raise RuntimeError("备份目标越界，已中止清理：" + item["rel"])
@@ -1503,13 +1519,7 @@ def clean_execute(projects_dir, days, apply, mode):
         # mode == "recycle"：整批移入系统回收站（可恢复）
         paths = []
         for item in files:
-            src = (root / item["rel"]).resolve()
-            if root not in src.parents or src.suffix.lower() != ".jsonl" or not src.is_file():
-                raise RuntimeError("异常路径，已中止清理：" + item["rel"])
-            st = src.stat()
-            if st.st_size != item["size"]:
-                raise RuntimeError("文件大小与预览不一致，已中止清理：" + item["rel"])
-            paths.append(str(src))
+            paths.append(str(_verify_clean_target(root, item)))
         ok, failed = send_to_recycle_bin(paths)
         if not ok:
             raise RuntimeError("移入回收站失败：" + "；".join(failed[:5]))

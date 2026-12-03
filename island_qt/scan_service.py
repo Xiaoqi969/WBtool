@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """island_qt/scan_service.py — 灵动岛的扫描服务（Python 版）。
 
-契约严格对齐 island/src/scanner.js 的 summary()，渲染层可无缝换源：
+契约（summary() 的键集合与类型由 _probe_b13.py 钉死；历史来源是已冻结的 island/src/scanner.js，渲染层可无缝换源）：
     {
       "today":  {"token": 0, "credit": 0, "in": 0, "out": 0, "ratePerSec": 0},
       "active": [{"name": "会话标题", "tokens": 0, "last": "HH:MM", "rate": 0.0,
@@ -22,7 +22,8 @@ token 总量只说明今天用了多少，跟「当前这轮还剩多少余量�
 
 `quota[]`（2026-11-28 新增）是模型配额的消耗曲线：每行 LLM 调用都带
 `rawUsage.quota = {model, percent, reset_at}`，percent 是该配额窗口的**已用**百分比。
-按 reset_at 分窗（窗口一换就把旧点丢掉，曲线只讲当前这一窗），summary 里降采样到
+按 (模型, reset_at) 分窗各存各的（扫描顺序不等于时间顺序，见 `_add_quota`），
+summary 取「采样时间最新」的一窗，reset_at 已过期的整窗丢弃，再降采样到
 QUOTA_SERIES_MAX 个点交给渲染层画面积折线。
 
 两层结构：
@@ -81,8 +82,28 @@ def _now_ms() -> float:
     return time.time() * 1000
 
 
+def _trim_before(evts: List[tuple], lo: float) -> List[tuple]:
+    """裁掉时间戳早于 lo 的事件；首条已在 lo 之后就原样返回（不分配新列表）。
+
+    flow / session_flow 的事件按时间追加，首条最新就不会有更旧的——只需看首条。
+    """
+    if evts and evts[0][0] < lo:
+        return [e for e in evts if e[0] >= lo]
+    return evts
+
+
+def _windowed_rate(evts: List[tuple], now_ms: float) -> float:
+    """最近 RATE_WINDOW_MS 内的 output token 总量 ÷ 窗口秒数。
+
+    只算模型生成的 token、不含 prompt（口径对齐 DeepSeek / ChatGPT / Claude 客户端的 tok/s）；
+    用事件自身时间戳判断窗口归属，比「扫描时刻」更贴近真实消耗时点。
+    """
+    cutoff = now_ms - RATE_WINDOW_MS
+    return sum(e[1] for e in evts if e[0] >= cutoff) / (RATE_WINDOW_MS / 1000)
+
+
 class Tracker:
-    """增量聚合器。字段语义与 scanner.js 的 Scanner 一一对应。"""
+    """增量聚合器。字段语义沿用 scanner.js（legacy）的 Scanner，契约由 _probe_b13.py 钉死。"""
 
     def __init__(self, root=None) -> None:
         self.root = Path(root) if root else default_projects_dir()
@@ -130,13 +151,12 @@ class Tracker:
         长跑时旧会话会一直留在字典里，所以每轮扫描再统一收一次。
         """
         lo = now_ms - 2 * RATE_WINDOW_MS
-        if self.flow and self.flow[0][0] < lo:
-            self.flow = [e for e in self.flow if e[0] >= lo]
+        self.flow = _trim_before(self.flow, lo)
         for sid, evts in list(self.session_flow.items()):
             if not evts or evts[-1][0] < lo:
                 self.session_flow.pop(sid, None)
-            elif evts[0][0] < lo:
-                self.session_flow[sid] = [e for e in evts if e[0] >= lo]
+            else:
+                self.session_flow[sid] = _trim_before(evts, lo)
 
     def _walk(self, path: str, now: dt.datetime) -> None:
         try:
@@ -286,20 +306,13 @@ class Tracker:
         return out
 
     def rate_per_sec(self, now_ms: Optional[float] = None) -> float:
-        """生成速度（tok/s）：最近 RATE_WINDOW_MS 内产出的 output token 除以窗口秒数。
+        """整体生成速度（tok/s）。口径见 `_windowed_rate`。
 
-        口径对齐 DeepSeek / ChatGPT / Claude 客户端的 tok/s —— 只算模型生成的
-        token，不含 prompt。若把 total 也算进来，agent 每轮工具调用重放整个上下文
-        都会计入，数字会比真实生成速度高两个数量级。
-
-        用事件自身时间戳判断窗口归属，比「扫描时刻」更贴近真实消耗时点。
+        这里的懒裁剪只裁到两倍窗口（留一窗余量，避免每帧重分配），`_trim_flows` 每轮再统一收。
         """
         now = _now_ms() if now_ms is None else now_ms
-        cutoff = now - RATE_WINDOW_MS
-        if self.flow and self.flow[0][0] < cutoff - RATE_WINDOW_MS:
-            self.flow = [e for e in self.flow if e[0] >= cutoff - RATE_WINDOW_MS]
-        total = sum(e[1] for e in self.flow if e[0] >= cutoff)
-        return total / (RATE_WINDOW_MS / 1000)
+        self.flow = _trim_before(self.flow, now - 2 * RATE_WINDOW_MS)
+        return _windowed_rate(self.flow, now)
 
     def session_rate(self, sid: str, now_ms: Optional[float] = None) -> float:
         """单个会话的生成速度（tok/s）。窗口、口径、事件时间戳判定都与 `rate_per_sec` 相同。
@@ -311,12 +324,9 @@ class Tracker:
         if not evts:
             return 0.0
         now = _now_ms() if now_ms is None else now_ms
-        cutoff = now - RATE_WINDOW_MS
-        if evts[0][0] < cutoff - RATE_WINDOW_MS:
-            evts = [e for e in evts if e[0] >= cutoff - RATE_WINDOW_MS]
-            self.session_flow[sid] = evts
-        total = sum(e[1] for e in evts if e[0] >= cutoff)
-        return total / (RATE_WINDOW_MS / 1000)
+        evts = _trim_before(evts, now - 2 * RATE_WINDOW_MS)
+        self.session_flow[sid] = evts
+        return _windowed_rate(evts, now)
 
     def quota_list(self) -> List[dict]:
         """每个模型一条「当前窗口」的配额曲线，按「已用最多」优先排序。

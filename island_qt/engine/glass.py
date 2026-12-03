@@ -230,13 +230,8 @@ class Backdrop(QtCore.QObject):
         return b
 
     def brush(self, window_origin: QtCore.QPoint) -> QtGui.QBrush | None:
-        """返回把模糊小图铺到窗口坐标的画刷。window_origin = 窗口左上角的全局坐标。"""
-        tiny, rect, _ = self.state
-        if tiny is None:
-            return None
-        b = QtGui.QBrush(tiny)
-        tr = QtGui.QTransform()
-        tr.translate(rect.x() - window_origin.x(), rect.y() - window_origin.y())
-        tr.scale(rect.width() / tiny.width(), rect.height() / tiny.height())
-        b.setTransform(tr)
-        return b
+        """返回把模糊小图铺到窗口坐标的画刷。window_origin = 窗口左上角的全局坐标。
+
+        与 `brush_for` 是同一把刷子：这里只是用实例自己的 state 调它（B18 断言两者一致）。
+        """
+        return self.brush_for(self.state, window_origin)
