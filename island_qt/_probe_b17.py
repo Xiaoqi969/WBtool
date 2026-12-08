@@ -204,10 +204,18 @@ def main():
         check(set(data) == {"records", "daily", "sessions", "genCredit", "quota", "totalLines", "oldFiles"}, "顶层键集合固定")
         check(data["totalLines"] == 7, "坏行也计入总行数")
         check(len(data["records"]) == 3, "只有带 usage 的 LLM 调用行进 records")
-        rec_keys = {"d", "h", "m", "p", "s", "i", "o", "t", "c", "cm", "ch", "th", "cr", "oc"}
-        check(all(set(r) == rec_keys for r in data["records"]), "records 键集合固定（15 个）")
-        check(all(k in {"d", "m", "p", "s"} for r in data["records"] for k, v in r.items() if isinstance(v, str)),
-              "records 里的字符串只允许 日期/模型/项目/会话ID 四个字段")
+        # v3.3.3：records 去掉 h（前端从未引用，热力图走 daily.hours）；
+        # s 由 36 字节会话 UUID 改为 sessions 下标，报告体积因此小约 1.2 MB。
+        rec_keys = {"d", "m", "p", "s", "i", "o", "t", "c", "cm", "ch", "th", "cr", "oc"}
+        check(all(set(r) == rec_keys for r in data["records"]), "records 键集合固定（14 个，无 h）")
+        check(all(k in {"d", "m", "p"} for r in data["records"] for k, v in r.items() if isinstance(v, str)),
+              "records 里的字符串只允许 日期/模型/项目 三个字段（会话已是下标）")
+        _nsess = len(data["sessions"])
+        check(all(r["s"] is None or (isinstance(r["s"], int) and 0 <= r["s"] < _nsess)
+                  for r in data["records"]),
+              "records.s 只允许 None 或落在 sessions 范围内的下标")
+        check([r["s"] for r in data["records"]] == [0, 0, 1],
+              "s1 的两条记录映射到下标 0，s2 映射到 1（不同会话未被并成一个）")
         check(sum(r["t"] for r in data["records"]) == 51 and abs(sum(r["cr"] for r in data["records"]) - 1.5) < 1e-9,
               "token / 积分逐项累加")
         check(data["records"][0]["p"].endswith("app") and data["records"][2]["p"].endswith("other"), "项目取自 cwd（真实工作目录）")

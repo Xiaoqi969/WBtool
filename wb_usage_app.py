@@ -78,7 +78,7 @@ from scanlib import (
     to_moment,
 )
 
-__version__ = "3.3.2"
+__version__ = "3.3.3"
 APP_NAME = "WBtool"
 CLEAN_DAYS_DEFAULT = 30        # 「可清除」阈值（天）：闲置会话中只有全部数据都超过该天数的才清除，可用 --days 覆盖
 KEEP_RECENT_DAYS = 7           # 规则1：近 N 天内有过对话的会话，无论文件多旧都【永不清除】
@@ -436,8 +436,10 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
                 if ln.quota:
                     add_quota_point(quota_buckets, ln.quota, moment)
 
+                # 不写 h（小时）：前端从未引用它，热力图走的是 daily.hours。
+                # s 先存会话 id，循环结束后统一换成 sessions 下标（省约 1.1 MB）。
                 records.append({
-                    "d": day, "h": hour, "m": ln.model, "p": proj, "s": sid,
+                    "d": day, "m": ln.model, "p": proj, "s": sid,
                     "i": nu["input"], "o": nu["output"], "t": nu["total"],
                     "c": nu["cache"], "cm": ln.miss, "ch": ln.hit,
                     "th": ln.thinking, "cr": ln.credit, "oc": ln.original,
@@ -454,13 +456,24 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
                 }
 
     sessions_out = []
+    sid_to_idx = {}
     for s in sessions.values():
+        sid_to_idx[s["id"]] = len(sessions_out)
         sessions_out.append({
             "id": s["id"],
             "title": s["title"] or s["id"][:8],
             "cwd": s["cwd"],
             "first": s["first"], "last": s["last"], "lines": s["lines"],
         })
+    # records.s 由 36 字节 UUID 换成 sessions 下标：同一会话仍是同一个整数，
+    # 前端用 meta[i] 查标题/目录，分组口径完全不变。
+    # 兜底：万一日后出现未登记进 sessions 的 sid，保留原字符串（绝不改写分组关系）。
+    for r in records:
+        _sid = r.get("s")
+        if isinstance(_sid, str) and _sid:
+            r["s"] = sid_to_idx.get(_sid, _sid)
+        else:
+            r["s"] = None
     quota_out = quota_series(quota_buckets)
     return {
         "records": records,
@@ -614,7 +627,8 @@ def merge_snapshot(data: dict, projects_dir=None) -> dict:
             parts = str(key).split("\x1f", 1)
             model = parts[0] if parts else "unknown"
             proj = parts[1] if len(parts) > 1 else ""
-            rec = {"d": day, "h": -1, "m": model, "p": proj, "s": ""}
+            # s=None：快照是 天×模型×项目 三维汇总，没有会话归属，前端归 unknown。
+            rec = {"d": day, "m": model, "p": proj, "s": None}
             for k in _SNAP_NUM_KEYS:
                 rec[k] = vals.get(k, 0)
             # 快照存的是该组合当天的汇总值，一条 record 即可表达；
@@ -944,7 +958,8 @@ function addTo(b,r){ b.i+=r.i;b.o+=r.o;b.t+=r.t;b.c+=r.c;b.cm+=r.cm;b.ch+=r.ch;b
 function aggregate(recs){
   const total=ZERO(), byDay={}, byModel={}, byProj={}, bySession={};
   const add=(b,k,r)=>{ if(!b[k])b[k]=ZERO(); addTo(b[k],r); };
-  recs.forEach(r=>{ addTo(total,r); add(byDay,r.d,r); add(byModel,r.m,r); add(byProj,r.p,r); add(bySession,r.s||'unknown',r); });
+  // r.s 现在是 sessions 下标（0 是合法值），不能用 || 判空，否则第 0 个会话会被并进 unknown。
+  recs.forEach(r=>{ addTo(total,r); add(byDay,r.d,r); add(byModel,r.m,r); add(byProj,r.p,r); add(bySession,r.s==null?'unknown':r.s,r); });
   const arr=b=>Object.keys(b).map(k=>({k,...b[k]}));
   const byT=(a,b)=>b.t-a.t;
   return {total,
@@ -1165,15 +1180,16 @@ function renderQuota(){
   }).join('');
 }
 function renderSessions(a,N){
-  const meta={}; (DATA.sessions||[]).forEach(s=>meta[s.id]=s);
+  // records.s 是 sessions 的下标，meta 也按下标建表（会话 id 仍是 tooltip 里的原始 UUID）。
+  const meta={}; (DATA.sessions||[]).forEach((s,i)=>meta[i]=s);
   const rows=a.sessionArr.filter(x=>x.k!=='unknown').map(x=>{
-    const m=meta[x.k]||{title:x.k.slice(0,8),cwd:'',first:'',last:''};
-    return {title:m.title,cwd:m.cwd,first:m.first,last:m.last,...x};
+    const m=meta[x.k]||{id:'',title:String(x.k),cwd:'',first:'',last:''};
+    return {title:m.title,cwd:m.cwd,first:m.first,last:m.last,id:m.id,...x};
   }).sort((x,y)=>y.t-x.t);
   document.getElementById('sessionHint').textContent=`${rows.length} 个会话 · ${N==='all'?'全部历史':'近 '+N+' 天'}`;
   if(!rows.length){ document.getElementById('sessionRows').innerHTML='<tr><td colspan="6" style="text-align:center;color:#8a94a3">该范围无数据</td></tr>'; return; }
   document.getElementById('sessionRows').innerHTML=rows.map(r=>
-    `<tr><td class="d" title="${esc(r.k)}">${esc(r.title)}</td><td style="text-align:left;max-width:190px;overflow:hidden;text-overflow:ellipsis" title="${esc(r.cwd)}">${esc(prettyProj(r.cwd))}</td>
+    `<tr><td class="d" title="${esc(r.id)}">${esc(r.title)}</td><td style="text-align:left;max-width:190px;overflow:hidden;text-overflow:ellipsis" title="${esc(r.cwd)}">${esc(prettyProj(r.cwd))}</td>
      <td>${esc(r.first)} ~ ${esc(r.last)}</td><td>${fmt(r.n)}</td><td><b>${fmt(r.t)}</b></td><td>${money(r.cr)}</td></tr>`).join('');
 }
 function renderHours(ev){

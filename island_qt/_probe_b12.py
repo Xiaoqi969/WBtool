@@ -84,7 +84,9 @@ def main():
         inj = [r for r in fresh["records"] if r["d"] == "2026-11-01" and r["m"] == "hy3"][0]
         check(inj["i"] == 300 and inj["o"] == 150 and inj["cr"] == 4.5, "注入 token=三条之和,未被重复放大")
         check(inj.get("n") == 3, "注入记录携带调用次数 n=3")
-        check(inj["s"] == "", "注入记录会话 ID 留空")
+        # v3.3.3：records.s 由会话 UUID 改为 sessions 下标后，无会话归属的记录用 None
+        # （原为空字符串）。前端 r.s==null → 'unknown'，分组口径不变。
+        check(inj["s"] is None, "注入记录无会话归属（s=None，前端归 unknown）")
 
         # --- 场景3: 幂等——再 merge 一次不再注入（历史已在 fresh 里）---
         info2 = w.merge_snapshot(fresh)
