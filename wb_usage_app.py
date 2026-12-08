@@ -78,7 +78,7 @@ from scanlib import (
     to_moment,
 )
 
-__version__ = "3.3.1"
+__version__ = "3.3.2"
 APP_NAME = "WBtool"
 CLEAN_DAYS_DEFAULT = 30        # 「可清除」阈值（天）：闲置会话中只有全部数据都超过该天数的才清除，可用 --days 覆盖
 KEEP_RECENT_DAYS = 7           # 规则1：近 N 天内有过对话的会话，无论文件多旧都【永不清除】
@@ -130,7 +130,48 @@ BROWSER_COMMANDS = (
 # 解析内核（norm_usage / num / bump / count_image_blocks / 逐行读取 / 时间戳
 # 单位判断）已抽到 scanlib.py，报表与灵动岛共用同一份实现，口径不会再分叉。
 # ----------------------------------------------------------------------------
-def scan_old_files(projects_dir=None, days=CLEAN_DAYS_DEFAULT):
+def _read_file_meta(p: Path):
+    """自行读取一个 jsonl 的 (size, mtime_day, last_day, lines) 供清理判定。
+
+    这是 scan_old_files 的「无缓存」数据来源：只有 run_clean 这类独立调用才走这里。
+    报表主路径由 collect_all 主扫描顺手收集同一组值（见其内 file_meta），
+    避免把整批日志为了拿「最晚日期」再解析一遍。
+
+    口径（与 collect_all 内收集逻辑必须完全一致）：
+      - lines 统计所有非空行（含 JSON 解析失败的行，与原实现相同）；
+      - last_day 取各行 timestamp 的最晚日期，时间戳缺失/非法时该行不参与（不回落 mtime）。
+    读取失败（OSError）返回 None，由调用方按「跳过此文件」处理。
+    """
+    try:
+        st = p.stat()
+        mtime_day = dt.datetime.fromtimestamp(st.st_mtime).date()
+    except (OSError, ValueError, OverflowError):
+        return None
+    last_day = None
+    lines = 0
+    try:
+        with p.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                lines += 1
+                try:
+                    o = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(o, dict):
+                    continue
+                moment = to_moment(o.get("timestamp"))
+                if moment is None:
+                    continue
+                if last_day is None or moment.date() > last_day:
+                    last_day = moment.date()
+    except OSError:
+        return None
+    return st.st_size, mtime_day, last_day, lines
+
+
+def scan_old_files(projects_dir=None, days=CLEAN_DAYS_DEFAULT, file_meta=None):
     """只读：按「两级删除范围」找出可清除的 jsonl，绝不修改、移动或删除任何文件。
 
     两级口径（对应需求，先保护、后清除，宁保守勿误删）：
@@ -141,6 +182,11 @@ def scan_old_files(projects_dir=None, days=CLEAN_DAYS_DEFAULT):
                因此「可清除」等价于：最晚对话日期 < 今天-days（此时自然也满足 idle>7 才考虑清除）。
     以整文件为单位（备份目录、系统回收站都是文件级操作），不逐行删，保留会话连续性。
     返回值只含相对路径、大小、日期与行数，不含绝对路径与任何日志正文。
+
+    file_meta：可选。{绝对路径: {"size","mtime","last","lines"}}，由 collect_all 主扫描
+        顺手收集（同一批文件本就要逐行读一遍，顺带记下判定所需字段）。提供时不再打开
+        文件，省掉「为拿最晚日期而二次解析整批日志」的开销；不提供时自行读取（run_clean）。
+        "last" 为 None 表示该文件所有行都没有可用时间戳。
     """
     root = Path(projects_dir) if projects_dir else PROJECTS_DIR
     n = max(1, int(days))
@@ -150,35 +196,23 @@ def scan_old_files(projects_dir=None, days=CLEAN_DAYS_DEFAULT):
     candidates = []
     protected_recent = 0   # 规则1 保护的会话数（近 KEEP_RECENT_DAYS 天内有对话）
     idle_kept = 0          # 闲置>KEEP_RECENT_DAYS 天，但数据未全超龄、予以保留的会话数
-    for p in sorted(root.rglob("*.jsonl")):
-        if not p.is_file():
-            continue
-        try:
-            st = p.stat()
-            mtime_day = dt.datetime.fromtimestamp(st.st_mtime).date()
-        except (OSError, ValueError, OverflowError):
-            continue
-        last_day = None
-        lines = 0
-        try:
-            with p.open("r", encoding="utf-8", errors="ignore") as fh:
-                for line in fh:
-                    if not line.strip():
-                        continue
-                    lines += 1
-                    try:
-                        o = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if not isinstance(o, dict):
-                        continue
-                    moment = to_moment(o.get("timestamp"))
-                    if moment is None:
-                        continue
-                    if last_day is None or moment.date() > last_day:
-                        last_day = moment.date()
-        except OSError:
-            continue
+
+    # 数据来源二选一：主扫描顺手的元信息 / 自行遍历读取。分类判定只有下面一份。
+    if file_meta is not None:
+        items = ((Path(k), v["size"], v["mtime"], v["last"], v["lines"])
+                 for k, v in sorted(file_meta.items()))
+    else:
+        def _iter_meta():
+            for p in sorted(root.rglob("*.jsonl")):
+                if not p.is_file():
+                    continue
+                got = _read_file_meta(p)
+                if got is None:
+                    continue
+                yield (p,) + got
+        items = _iter_meta()
+
+    for p, size, mtime_day, last_day, lines in items:
         last = last_day or mtime_day  # 没有时间戳时退化为文件修改日期
         # 两级判定：内容最晚日期或文件修改日期落在近 KEEP_RECENT_DAYS 天内 => 规则1 保护
         if last >= recent_cutoff or mtime_day >= recent_cutoff:
@@ -192,7 +226,7 @@ def scan_old_files(projects_dir=None, days=CLEAN_DAYS_DEFAULT):
                 continue
             candidates.append({
                 "rel": rel,
-                "size": st.st_size,
+                "size": size,
                 "last": last.isoformat(),
                 "mtime": mtime_day.isoformat(),
                 "lines": lines,
@@ -311,27 +345,53 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
     # 改名只写库不写 jsonl，不读这里报告会一直显示 AI 自动生成的旧标题。
     titles = custom_titles()
 
+    # 每个 jsonl 的清理判定元信息，顺手在主扫描里收集，避免 scan_old_files 二次解析整批日志。
+    # 键用 os.walk 给出的绝对/相对路径（与 scan_old_files 的 root 同源，可 relative_to）。
+    file_meta = {}
+
     scan_root = Path(projects_dir) if projects_dir else PROJECTS_DIR
     for root, _, files in os.walk(scan_root):
         for fn in files:
             if not fn.endswith(".jsonl"):
                 continue
             path = os.path.join(root, fn)
+            # stat 只用于清理判定与 mtime 回落；失败也不影响读取（与原行为一致：
+            # 原代码 stat 失败时 mtime=None 仍继续扫描该文件）。
             try:
-                mtime = os.path.getmtime(path) * 1000
-            except OSError:
+                stt = os.stat(path)
+                mtime = stt.st_mtime * 1000
+                mtime_day = dt.datetime.fromtimestamp(stt.st_mtime).date()
+                f_size = stt.st_size
+                have_stat = True
+            except (OSError, ValueError, OverflowError):
                 mtime = None
+                mtime_day = f_size = None
+                have_stat = False
             fallback_proj = os.path.basename(os.path.dirname(path))
+
+            # 本文件的清理判定累加量：非空行数 + 最晚 timestamp 日期（不回落 mtime）
+            f_lines = 0
+            f_last_day = None
 
             # 逐行读取 / 时间戳单位判断交给 scanlib（与灵动岛同一份实现）
             for row in iter_jsonl(path, mtime_ms=mtime):
                 total_lines += 1
+                f_lines += 1
                 o = row.data
                 if o is None:          # 坏行或非 dict：计入总行数，但不参与统计
                     continue
                 moment = row.moment
                 day = row.day
                 hour = moment.hour if moment else -1
+
+                # 清理判定用的「最晚日期」只认行内 timestamp，不回落 mtime
+                # （与 scan_old_files 的 last_day 口径一致；row.moment 会回落，故须另算）。
+                _ts = o.get("timestamp")
+                if isinstance(_ts, (int, float)) and not isinstance(_ts, bool) and _ts:
+                    if moment is not None:
+                        _d = moment.date()
+                        if f_last_day is None or _d > f_last_day:
+                            f_last_day = _d
 
                 ln = to_line(row, fallback_proj, titles)
                 typ, sid, cwd, proj, pd = ln.typ, ln.sid, ln.cwd, ln.proj, ln.pd
@@ -383,6 +443,16 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
                     "th": ln.thinking, "cr": ln.credit, "oc": ln.original,
                 })
 
+            # 本文件读完：登记清理判定元信息。仅 stat 成功才登记——
+            # 拿不到 size/mtime 时让 scan_old_files 回落到自行读取（与原实现一致）。
+            if have_stat:
+                file_meta[path] = {
+                    "size": f_size,
+                    "mtime": mtime_day,
+                    "last": f_last_day,
+                    "lines": f_lines,
+                }
+
     sessions_out = []
     for s in sessions.values():
         sessions_out.append({
@@ -399,7 +469,7 @@ def collect_all(projects_dir=None, clean_days=CLEAN_DAYS_DEFAULT):
         "genCredit": gen_credit,
         "quota": quota_out,
         "totalLines": total_lines,
-        "oldFiles": scan_old_files(scan_root, clean_days),
+        "oldFiles": scan_old_files(scan_root, clean_days, file_meta=file_meta),
     }
 
 
