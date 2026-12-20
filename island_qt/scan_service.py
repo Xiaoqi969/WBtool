@@ -51,6 +51,7 @@ except ImportError:                     # pragma: no cover
     QtCore = None                       # type: ignore[assignment]
     _HAS_QT = False
 
+import state_cache                          # noqa: E402
 from scanlib import (
     ACTIVE_WINDOW_MIN,
     RATE_WINDOW_MS,
@@ -105,7 +106,7 @@ def _windowed_rate(evts: List[tuple], now_ms: float) -> float:
 class Tracker:
     """增量聚合器。字段语义沿用 scanner.js（legacy）的 Scanner，契约由 _probe_b13.py 钉死。"""
 
-    def __init__(self, root=None) -> None:
+    def __init__(self, root=None, state_path=None) -> None:
         self.root = Path(root) if root else default_projects_dir()
         self.reader = IncrementalReader()
         self.titles: Dict[str, str] = {}            # sid -> 用户改过的界面名（每轮刷新）
@@ -113,6 +114,9 @@ class Tracker:
         self.session_tokens: Dict[str, dict] = {}  # sid -> {day: tokens}
         self.active: Dict[str, dict] = {}          # sid -> {last, title, proj}
         self.files: set = set()
+        # path -> (size, mtime_ns)：**读取那一刻**的 stat。快照靠它判断「读完到写盘之间
+        # 文件有没有被原地动过」，没有这条凭据就不写快照（见 state_cache.dump）。
+        self.file_stat: Dict[str, tuple] = {}
         self.start_time = _now_ms()                # 用于流速：只统计启动后的用量
         self.boot_tokens = 0
         self.flow: List[tuple] = []                # [(事件毫秒, 本次新增 output token)]
@@ -125,6 +129,34 @@ class Tracker:
         # 扫描顺序不等于时间顺序，旧会话文件后扫到会把「当前窗口」冲掉（见 _add_quota）。
         self.quota: Dict[str, Dict[int, List[tuple]]] = {}
         self._recomputing = False
+        # 快照：只有传入 state_path 才启用（ScanWorker 会传；CLI 与探针默认不碰盘）。
+        # 读不到 / 校验不过就保持冷扫，restore 失败同样不留半恢复状态。
+        self.state_path = Path(state_path) if state_path else None
+        self.restored_sids: set = set()
+        if self.state_path is not None:
+            data = state_cache.load(self.state_path, self.root)
+            if data is not None:
+                state_cache.restore(self, data)
+
+    def save_state(self) -> bool:
+        """把当前聚合与读取偏移写成快照；没启用快照或写失败都返回 False。"""
+        if self.state_path is None:
+            return False
+        return state_cache.save(self.state_path, self)
+
+    def _reapply_titles(self) -> None:
+        """给「从快照恢复、且本轮没有新行」的会话补一次改名。
+
+        冷扫会重新解析每一行，标题按「库里的改名优先、否则 aiTitle」重算；恢复态的
+        那些会话本轮一个字节都不读，标题只能沿用快照。这里用同一优先级补齐：
+        库里有改名就用最新的，没有就保持快照里的 aiTitle（文件没变，它也不会变）。
+        只做一轮 —— 之后各轮与冷扫行为完全一致。
+        """
+        for sid in self.restored_sids:
+            s = self.active.get(sid)
+            if s is not None and sid in self.titles:
+                s["title"] = self.titles[sid]
+        self.restored_sids = set()
 
     # -- 扫描 ---------------------------------------------------------------
     def scan_once(self) -> "Tracker":
@@ -132,6 +164,8 @@ class Tracker:
         # 每轮重读用户改过的会话名：改名是低频操作，但改完希望下一轮（≤10s）就生效。
         # 只读 SQLite 约 10~30ms，相对首轮扫描 1.7s / 稳态增量可忽略。
         self.titles = custom_titles()
+        if self.restored_sids:
+            self._reapply_titles()
         # 上下文占用同理：客户端每轮对话后更新，跟着 10s 的节拍走，展开态才不会看到过时的百分比。
         self.ctx = session_context()
         if self.root.is_dir():
@@ -175,6 +209,12 @@ class Tracker:
 
     def _scan_file(self, path: str, now: dt.datetime) -> None:
         self.files.add(path)
+        try:
+            st = os.stat(path)
+            # 键与 IncrementalReader 一致（normcase），否则 dump 按偏移查凭据会查不到
+            self.file_stat[os.path.normcase(path)] = (st.st_size, st.st_mtime_ns)
+        except OSError:
+            self.file_stat.pop(os.path.normcase(path), None)
         rows, truncated = self.reader.read(path)
         if truncated:
             self._recompute(now)
@@ -195,6 +235,7 @@ class Tracker:
             self.session_tokens.clear()
             self.active.clear()
             self.files.clear()
+            self.file_stat.clear()
             self.boot_tokens = 0
             self.flow.clear()
             self.session_flow.clear()
@@ -396,19 +437,36 @@ if _HAS_QT:
         summaryReady = QtCore.Signal(dict)
         failed = QtCore.Signal(str)
 
-        def __init__(self, root=None, interval_sec: int = SCAN_INTERVAL_SEC, parent=None):
+        def __init__(self, root=None, interval_sec: int = SCAN_INTERVAL_SEC,
+                     state_path=None, save_interval_sec: int = 60, parent=None):
             super().__init__(parent)
-            self.tracker = Tracker(root)
+            self.tracker = Tracker(root, state_path=state_path)
             self.interval_sec = max(5, int(interval_sec))
+            self.save_interval_sec = max(10, int(save_interval_sec))
+            self._last_save = 0.0
             self._stop_evt = threading.Event()
 
         def run(self) -> None:            # noqa: D102
             while not self._stop_evt.is_set():
+                scanned_ok = False
                 try:
                     self.tracker.scan_once()
                     self.summaryReady.emit(self.tracker.summary())
+                    scanned_ok = True
                 except Exception as exc:  # 单次扫描失败不该拖死线程
                     self.failed.emit(f"{type(exc).__name__}: {exc}")
+                # 快照节流写：首轮扫完立刻落一次，之后每 save_interval_sec 一次。
+                # 只在**整轮扫描正常结束**后写：扫描中途抛异常时偏移可能已经推进、
+                # 聚合却没跟上，把这种半状态写盘会让下次启动少算数据。
+                # 写失败只影响「下次启动快不快」，不能把它当成扫描失败报上去。
+                if scanned_ok and self.tracker.state_path is not None:
+                    now = time.time()
+                    if now - self._last_save >= self.save_interval_sec:
+                        self._last_save = now
+                        try:
+                            self.tracker.save_state()
+                        except Exception as exc:      # noqa: BLE001
+                            self.failed.emit(f"快照写入失败 {type(exc).__name__}: {exc}")
                 self._stop_evt.wait(self.interval_sec)
 
         def stop(self) -> None:

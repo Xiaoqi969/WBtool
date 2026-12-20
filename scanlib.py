@@ -403,6 +403,16 @@ class IncrementalReader:
     def reset(self) -> None:
         self._state.clear()
 
+    def export_state(self) -> Dict[str, dict]:
+        """每个文件的 {offset, buf} 副本，供快照持久化（island_qt/state_cache.py）。"""
+        return {path: {"offset": st["offset"], "buf": st["buf"]}
+                for path, st in self._state.items()}
+
+    def import_state(self, state: Dict[str, dict]) -> None:
+        """整体替换读取状态。调用方负责保证每个 offset 与文件当前大小对得上。"""
+        self._state = {os.path.normcase(path): {"offset": int(st["offset"]), "buf": bytes(st["buf"])}
+                       for path, st in state.items()}
+
     def read(self, path, *, mtime_ms=None) -> Tuple[List[Row], bool]:
         """返回 (新解析出的行, 是否发生截断重写)。"""
         try:
@@ -410,10 +420,14 @@ class IncrementalReader:
         except OSError:
             return [], False
 
-        st = self._state.get(path)
+        # 键用 normcase：Windows 上路径大小写不敏感，若两次扫描拿到同一个文件的不同
+        # 大小写（改名 / 挂载方式变化），按原样做键会把它当成新文件从头再读一遍，
+        # 聚合里就会被重复累加。normcase 在大小写敏感的文件系统上是恒等变换。
+        key = os.path.normcase(path)
+        st = self._state.get(key)
         if st is None:
             st = {"offset": 0, "buf": b""}
-            self._state[path] = st
+            self._state[key] = st
         if size < st["offset"]:
             # 文件被重写：丢掉旧状态，从零开始，并让上层清空自己的聚合
             st["offset"] = 0

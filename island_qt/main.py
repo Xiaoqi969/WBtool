@@ -17,6 +17,7 @@
     python island_qt/main.py                 正常启动
     python island_qt/main.py --self-test 20  20 秒后自检并退出（无人值守冒烟）
     python island_qt/main.py --debug         启动时打印窗口几何与采样状态
+    python island_qt/main.py --no-state      不用首扫快照，强制全量冷扫（对照 / 排障用）
 
 打包后没有控制台：冻结态下 stdout/stderr 自动落到
     %APPDATA%/WBtool-island/island-qt.log
@@ -41,6 +42,7 @@ from PySide6 import QtCore, QtWidgets  # noqa: E402
 
 from prefs import data_dir, prefs_path          # noqa: E402
 from scan_service import ScanWorker            # noqa: E402
+import state_cache                             # noqa: E402
 from single import InstanceServer, notify_existing   # noqa: E402
 from tray import IslandTray                    # noqa: E402
 from window import IslandWindow                # noqa: E402
@@ -109,7 +111,8 @@ def main(argv: list[str] | None = None) -> int:
     # 扫描线程必须等胶囊先画出来再跑：首次全量扫描要读 20+ 个 jsonl、约 1.7s，
     # 与首帧同时争 GIL 会把胶囊出现的时间往后拖。这里先挂到「首帧已呈现」上，
     # 另配 1.5s 兜底（远端桌面/被遮挡等拿不到 paint 的情况下照常开扫）。
-    worker = ScanWorker()
+    worker = ScanWorker(
+        state_path=None if "--no-state" in argv else state_cache.default_state_path())
     worker.summaryReady.connect(win.apply_summary)
     worker.failed.connect(lambda msg: print(f"[island_qt] 扫描失败 {msg}", flush=True))
     _scan_started = False
